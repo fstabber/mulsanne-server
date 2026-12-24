@@ -38,7 +38,7 @@ Frames are kept **in memory only**, so live timing needs a single machine: with 
 
 ## Deploy
 
-The server runs on Fly.io in two apps: `fly.test.toml` (testing, used by dev builds via `MULSANNE_API_URL`) and `fly.toml` (production, `api.mulsanne.xyz`). Secrets (`DATABASE_URL`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`) are set with `fly secrets set`.
+Production (`api.mulsanne.xyz`) runs on a VPS with Docker Compose: the server, Postgres and Caddy, from [`deploy/`](deploy). Testing (`fly.test.toml`, used by dev builds via `MULSANNE_API_URL`) runs on Fly.io; its secrets (`DATABASE_URL`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`) are set with `fly secrets set`.
 
 This repo is the only thing that deploys. GitHub Actions (`.github/workflows/ci.yml`):
 
@@ -57,14 +57,36 @@ This repo is the only thing that deploys. GitHub Actions (`.github/workflows/ci.
 
 **Compatibility:** installed apps update at their own pace, so production must keep working for every released app version. Make API changes additive: new endpoints and optional fields, never removed or renamed ones.
 
-The deploys use app-scoped Fly deploy tokens stored as repository secrets, `FLY_API_TOKEN_TESTING` and `FLY_API_TOKEN_PRODUCTION`:
+Testing deploys with an app-scoped Fly deploy token, stored as a repository secret:
 
 ```bash
 fly tokens create deploy -a mulsanne-api-test | gh secret set FLY_API_TOKEN_TESTING
 ```
 
+Production deploys over SSH with the key in the secret `VPS_SSH_KEY`, checked against the host keys in the variable `VPS_KNOWN_HOSTS`. That key can only run `deploy/release.sh`.
+
+After deploying, check `/healthz`, `/v1/version` and `/v1/ip`.
+
+### The VPS
+
+Everything is in `/opt/mulsanne`; settings and secrets are in its `.env` (see [`deploy/env.example`](deploy/env.example)). To set up a fresh Debian 13 VPS, or to install changes to the files in `deploy/`, copy that directory over and run it as root:
+
 ```bash
-fly tokens create deploy -a mulsanne-api | gh secret set FLY_API_TOKEN_PRODUCTION
+scp -r deploy root@api.mulsanne.xyz:/root/ && ssh root@api.mulsanne.xyz /root/deploy/setup.sh "'$(cat vps_deploy_key.pub)'"
 ```
 
-After deploying, check `/healthz`, `/v1/version` and `/v1/ip`. Admin commands run on the machine: `fly ssh console -a <app> -C "mulsanne-server tracks list"`.
+On the VPS, in `/opt/mulsanne`:
+
+```bash
+docker compose logs -f api
+docker compose exec api mulsanne-server tracks list
+docker compose pull postgres caddy && docker compose up -d   # minor updates
+```
+
+The database is dumped every night (`backup.sh`): a week of dumps stays in `backups/`, a month in the bucket `BACKUP_S3_BUCKET`. `systemctl status mulsanne-backup` shows the last run. To restore a dump:
+
+```bash
+docker compose stop api
+docker compose exec -T postgres pg_restore -U mulsanne -d mulsanne --clean --if-exists --no-owner --single-transaction < backups/<file>.dump
+docker compose start api
+```

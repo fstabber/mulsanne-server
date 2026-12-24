@@ -1,0 +1,8 @@
+{
+	admin off
+}
+
+# HTTPS certificates are issued and renewed automatically.
+{$SITE_ADDRESS} {
+	reverse_proxy 127.0.0.1:8080
+}
