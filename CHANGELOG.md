@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/fstabber/mulsanne-server/compare/v1.3.0...v1.4.0) (2026-12-24)
+
+
+### Features
+
+* add friends, shared sessions and public profiles ([#9](https://github.com/fstabber/mulsanne-server/issues/9)) ([36d3f74](https://github.com/fstabber/mulsanne-server/commit/36d3f7464c792cfe723f122718b169a8a279fdf0))
+
 ## [1.3.0](https://github.com/szpolny/mulsanne-server/compare/v1.2.0...v1.3.0) (2026-11-22)
 
 
