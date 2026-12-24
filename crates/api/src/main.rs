@@ -51,6 +51,7 @@ async fn serve(db: PgPool) -> Result<()> {
     }
     let state = mulsanne_server::AppState::new(db).with_traces(traces).with_proxy_hops(proxy_hops).with_admin(admin);
     tokio::spawn(state.live.clone().sweep_forever(state.db.clone()));
+    tokio::spawn(mulsanne_server::sessions::purge_forever(state.db.clone()));
     let app = mulsanne_server::app(state);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("mulsanne-server {} listening on {bind}", mulsanne_server::version());

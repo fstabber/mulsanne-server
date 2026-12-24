@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
@@ -22,7 +22,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::stream::{self, Stream};
-use mulsanne_api::{LivePushed, LiveShareCreated};
+use mulsanne_api::{LivePushed, LiveShareCreated, UpdateLiveShare};
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::auth::{AuthUser, SignedKey};
 use crate::error::{AppError, AppResult};
-use crate::AppState;
+use crate::{unix_now, AppState};
 
 /// A share ends this long after it was created, even if the app keeps
 /// pushing; long enough for a 24-hour race with its warmup.
@@ -400,10 +400,6 @@ fn full_server() -> AppError {
     AppError::new(StatusCode::SERVICE_UNAVAILABLE, "full", "Too many live sessions right now; try again later")
 }
 
-fn unix_now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
-}
-
 /// `POST /v1/live`: opens a share for the signed-in user, ending their
 /// previous one.
 pub async fn create(
@@ -490,6 +486,28 @@ pub async fn push_map(
     let map = compact_object(&body, "track map")?;
     restore(&state, &id, &key).await?;
     state.live.push_map(&id, &key, map, Instant::now())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PATCH /v1/live/{id}`: whether the owner's friends see the share too.
+pub async fn update(
+    State(state): State<AppState>,
+    SignedKey(key): SignedKey,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateLiveShare>,
+) -> AppResult<StatusCode> {
+    let updated = sqlx::query(
+        "UPDATE live_shares s SET friends = $3 FROM users u
+         WHERE s.id = $1 AND u.id = s.user_id AND u.public_key = $2 AND s.ended_at IS NULL",
+    )
+    .bind(&id)
+    .bind(&key[..])
+    .bind(req.friends)
+    .execute(&state.db)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(not_found());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1,16 +1,19 @@
 pub mod admin;
 pub mod auth;
 pub mod error;
+pub mod friends;
 pub mod laps;
 pub mod live;
+pub mod profiles;
 pub mod ratelimit;
+pub mod sessions;
 pub mod traces;
 pub mod tracks;
 pub mod users;
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
@@ -36,6 +39,12 @@ pub struct AppState {
     pub live: Arc<live::Hub>,
     /// New live shares per user.
     pub live_creates: Arc<ratelimit::Limiter<Uuid>>,
+    /// Friend invites created, and attempts to accept one, per user.
+    pub invites: Arc<ratelimit::Limiter<Uuid>>,
+    pub accepts: Arc<ratelimit::Limiter<Uuid>>,
+    /// Shared or updated sessions, and record syncs, per user.
+    pub session_shares: Arc<ratelimit::Limiter<Uuid>>,
+    pub record_syncs: Arc<ratelimit::Limiter<Uuid>>,
     /// Admin dashboard settings; `None` disables `/v1/admin` (see [`admin`]).
     pub admin: Option<Arc<admin::Config>>,
 }
@@ -46,6 +55,7 @@ impl AppState {
     }
 
     pub fn with_lap_limit(db: PgPool, laps_per_hour: usize) -> Self {
+        let per_hour = |max| Arc::new(ratelimit::Limiter::new(max, Duration::from_secs(3600)));
         Self {
             db,
             proxy_hops: 0,
@@ -56,6 +66,10 @@ impl AppState {
             traces: None,
             live: Arc::new(live::Hub::default()),
             live_creates: Arc::new(ratelimit::Limiter::new(live::SHARES_PER_HOUR, Duration::from_secs(3600))),
+            invites: per_hour(30),
+            accepts: per_hour(30),
+            session_shares: per_hour(240),
+            record_syncs: per_hour(240),
             admin: None,
         }
     }
@@ -76,6 +90,10 @@ impl AppState {
     }
 }
 
+pub(crate) fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 /// The deployed release, e.g. `0.2.0` in production or `testing-1a2b3c4` on
 /// testing; set by the deploy workflow in `MULSANNE_VERSION`. App releases
 /// check production's before shipping (`GET /v1/version`).
@@ -91,6 +109,23 @@ pub fn app(state: AppState) -> Router {
     let signed = Router::new()
         .route("/v1/users", post(users::register))
         .route("/v1/me", get(users::me).patch(users::update_me).delete(users::delete_me))
+        .route("/v1/me/profile", put(profiles::enable).delete(profiles::disable))
+        .route("/v1/me/laps", get(sessions::my_laps))
+        .route("/v1/me/sessions", get(sessions::mine))
+        .route("/v1/me/records", put(friends::sync_records).delete(friends::clear_records))
+        .route("/v1/invites", post(friends::invite).delete(friends::cancel_invites))
+        .route("/v1/friends", get(friends::list).post(friends::accept))
+        .route("/v1/friends/{id}", delete(friends::remove))
+        .route("/v1/friends/{id}/sessions", get(friends::sessions))
+        .route("/v1/friends/{id}/sessions/{session}", get(friends::session))
+        .route("/v1/friends/{id}/records", get(friends::records))
+        .route("/v1/friend-records", get(friends::board))
+        .route(
+            "/v1/sessions/{id}",
+            put(sessions::share)
+                .delete(sessions::unshare)
+                .route_layer(DefaultBodyLimit::max(sessions::SESSION_BODY_LIMIT)),
+        )
         .route("/v1/laps", post(laps::upload))
         .route("/v1/laps/{id}", delete(laps::delete))
         .route("/v1/live", post(live::create))
@@ -112,7 +147,7 @@ pub fn app(state: AppState) -> Router {
         tower_http::cors::CorsLayer::new().allow_origin(tower_http::cors::Any).allow_methods([axum::http::Method::GET]);
     let live_share = get(live::latest)
         .route_layer(cors.clone())
-        .merge(delete(live::end).route_layer(middleware::from_fn(auth::verify_signature)));
+        .merge(delete(live::end).patch(live::update).route_layer(middleware::from_fn(auth::verify_signature)));
 
     // The dashboard authenticates with a bearer token, not cookies, so any
     // origin may call it.
@@ -136,7 +171,10 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/live/{id}", live_share)
-        .route("/v1/live/{id}/events", get(live::events).route_layer(cors))
+        .route("/v1/live/{id}/events", get(live::events).route_layer(cors.clone()))
+        // Pages on the website: a session shared by link, and public profiles.
+        .route("/v1/shared/{link}", get(sessions::by_link).route_layer(cors.clone()))
+        .route("/v1/profiles/{id}", get(profiles::get).route_layer(cors.clone()))
         .route("/v1/ip", get(auth::show_ip))
         .route("/v1/version", get(|| async { version() }))
         .route("/v1/leaderboards", get(laps::leaderboard))

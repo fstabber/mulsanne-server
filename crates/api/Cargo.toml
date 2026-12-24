@@ -8,9 +8,10 @@ publish.workspace = true
 [dependencies]
 mulsanne-api.workspace = true
 axum = "0.8"
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "migrate", "macros"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "json", "migrate", "macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
 futures-util = { version = "0.3", default-features = false }
