@@ -1155,6 +1155,7 @@ name = "mulsanne-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
  "ed25519-dalek",
  "flate2",

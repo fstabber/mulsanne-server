@@ -1,5 +1,4 @@
 use std::net::{IpAddr, SocketAddr};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, FromRequestParts, Request};
@@ -11,7 +10,7 @@ use mulsanne_api::signing::{self, HEADER_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::{traces, AppState, BODY_LIMIT};
+use crate::{sessions, traces, unix_now, AppState, BODY_LIMIT};
 
 /// Public key of a request that passed [`verify_signature`].
 #[derive(Debug, Clone, Copy)]
@@ -21,13 +20,16 @@ pub struct SignedKey(pub [u8; 32]);
 /// passes the request on with a [`SignedKey`] extension.
 pub async fn verify_signature(req: Request, next: Next) -> Response {
     let (parts, body) = req.into_parts();
-    let limit = if parts.uri.path().ends_with("/trace") { traces::MAX_COMPRESSED } else { BODY_LIMIT };
+    let limit = match parts.uri.path() {
+        p if p.ends_with("/trace") => traces::MAX_COMPRESSED,
+        p if p.starts_with("/v1/sessions/") => sessions::SESSION_BODY_LIMIT,
+        _ => BODY_LIMIT,
+    };
     let Ok(body) = to_bytes(body, limit).await else {
         return AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "Request body is too large").into_response();
     };
     let header = |name| parts.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
     let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
 
     let key = match signing::verify(
         header(HEADER_KEY),
@@ -36,7 +38,7 @@ pub async fn verify_signature(req: Request, next: Next) -> Response {
         parts.method.as_str(),
         path,
         &body,
-        now,
+        unix_now(),
     ) {
         Ok(key) => key,
         Err(e) => return AppError::unauthorized(e.message()).into_response(),

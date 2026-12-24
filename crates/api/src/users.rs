@@ -8,12 +8,12 @@ use crate::auth::{AuthUser, ClientIp, SignedKey};
 use crate::error::{AppError, AppResult};
 use crate::AppState;
 
-const ME_COLUMNS: &str = "id, display_name, EXTRACT(EPOCH FROM created_at)::BIGINT";
+const ME_COLUMNS: &str = "id, display_name, EXTRACT(EPOCH FROM created_at)::BIGINT, profile_id";
 
-type MeRow = (Uuid, Option<String>, i64);
+type MeRow = (Uuid, Option<String>, i64, Option<String>);
 
-fn to_me((id, display_name, created_at): MeRow) -> Me {
-    Me { id: id.to_string(), display_name, created_at }
+fn to_me((id, display_name, created_at, profile_id): MeRow) -> Me {
+    Me { id: id.to_string(), display_name, created_at, profile_id }
 }
 
 fn display_name(name: Option<&str>) -> AppResult<Option<String>> {

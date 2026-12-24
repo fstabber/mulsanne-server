@@ -1,6 +1,6 @@
 # mulsanne-server
 
-Backend for Mulsanne's online features (lap rankings, car setup sharing).
+Backend for Mulsanne's online features: lap rankings, live timing, friends, shared sessions and public profiles.
 
 - `crates/api`: axum server (`mulsanne-server`)
 - `crates/types`: shared request/response types and request signing (`mulsanne-api`)
@@ -28,13 +28,28 @@ DATABASE_URL=postgres://mulsanne:mulsanne@localhost:5432/mulsanne_test cargo tes
 
 ## Request signing
 
-Every `/v1` request is signed with the install's Ed25519 key; see `crates/types/src/signing.rs`. The app (public repo) mirrors this in `src-tauri/src/online.rs`, and both test the same vector.
+Requests made on a driver's behalf are signed with their Ed25519 key (public reads, like the leaderboards, aren't); see `crates/types/src/signing.rs`. The app (public repo) mirrors this in `src-tauri/src/online.rs`, and both test the same vector.
 
 ## Live timing
 
 `/v1/live` relays live timing from the app to the viewer page at `mulsanne.xyz/live#<id>` (see `crates/api/src/live.rs`). The app opens a share (`POST /v1/live`) and pushes a JSON frame about once a second (`PUT /v1/live/{id}/frame`) plus the track outline when it changes (`PUT /v1/live/{id}/map`). Browsers read `GET /v1/live/{id}` and then follow `GET /v1/live/{id}/events` (server-sent events: `map`, `frame`, `end`). Those two routes allow any origin.
 
 Frames are kept **in memory only**, so live timing needs a single machine: with more, a viewer and the driver's app can land on different ones. The `live_shares` table only records who owns each share, so after a restart or deploy the owner's next push brings the share back under the same link.
+
+## Friends and sharing
+
+There are no accounts: a driver is a key. Each audience is separate, and nothing moves from one to another on its own:
+
+| Audience | What they see | Where |
+| --- | --- | --- |
+| Everyone | Ranked laps, with the driver's name or as Anonymous | `laps`, `/v1/leaderboards` |
+| Everyone with the profile link | The ranked laps shown under the driver's name | `users.profile_id`, `/v1/profiles/{id}` |
+| Friends | Shared sessions, records, and live timing opened to friends | `shared_sessions.friends`, `friend_records`, `live_shares.friends` |
+| Anyone with a session's link | That session, without the driver's name | `shared_sessions.link_id`, `/v1/shared/{link}` |
+
+- Friendships are mutual and start with a one-time invite (`/v1/invites`, `/v1/friends`); there is no search. Friends know each other by the friendship's id, never by user id.
+- Shared sessions are deleted after 90 days (`sessions::SHARE_DAYS`); the app keeps the original.
+- Don't mix ranked laps into anything friends see: among a few friends, an anonymous lap names its driver. For the same reason public reads give the day a lap was driven, not the time.
 
 ## Deploy
 

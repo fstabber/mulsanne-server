@@ -1,5 +1,3 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -20,21 +18,32 @@ const HOLD_MARGIN: f64 = 0.03;
 /// No car in the game is faster than this (m/s, ~450 km/h).
 const MAX_SPEED: f64 = 125.0;
 /// 2024-01-01, before any lap Mulsanne could have recorded.
-const EARLIEST_LAP: i64 = 1_704_067_200;
+pub(crate) const EARLIEST_LAP: i64 = 1_704_067_200;
 const MAX_TEXT: usize = 100;
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
+/// When lap `r` was driven, for others: noon UTC of that day, in Unix
+/// seconds. The exact time would help match an anonymous lap with a session
+/// its driver shared.
+pub(crate) const RECORDED_DAY: &str =
+    "EXTRACT(EPOCH FROM date_trunc('day', r.recorded_at AT TIME ZONE 'UTC') + interval '12 hours')::BIGINT";
+
 fn invalid(message: impl Into<String>) -> AppError {
     AppError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_lap", message)
 }
 
-fn text(name: &str, value: &str) -> AppResult<()> {
+pub(crate) fn text(name: &str, value: &str) -> AppResult<()> {
     if value.trim().is_empty() || value.chars().count() > MAX_TEXT || value.chars().any(char::is_control) {
         return Err(invalid(format!("Invalid {name}")));
     }
     Ok(())
+}
+
+/// A `.VEH` file name without extension, or empty.
+pub(crate) fn valid_livery(name: &str) -> bool {
+    name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Plausibility checks that need no database. Best-effort, not anti-cheat.
@@ -43,7 +52,7 @@ pub fn validate(lap: &LapUpload, now: i64) -> AppResult<()> {
     text("car", &lap.car)?;
     text("vehicle name", &lap.vehicle_name)?;
     text("car class", &lap.car_class)?;
-    if lap.veh_file.len() > 64 || !lap.veh_file.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+    if !valid_livery(&lap.veh_file) {
         return Err(invalid("Invalid livery"));
     }
     if lap.app_version.is_empty() || lap.app_version.len() > 32 {
@@ -82,7 +91,7 @@ pub fn validate(lap: &LapUpload, now: i64) -> AppResult<()> {
     Ok(())
 }
 
-fn parse_status(status: &str) -> LapStatus {
+pub(crate) fn parse_status(status: &str) -> LapStatus {
     if status == "held" {
         LapStatus::Held
     } else {
@@ -99,8 +108,7 @@ pub async fn upload(
     user: AuthUser,
     Json(lap): Json<LapUpload>,
 ) -> AppResult<(StatusCode, Json<LapUploaded>)> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    validate(&lap, now)?;
+    validate(&lap, crate::unix_now())?;
 
     let existing_sql = "SELECT id, status FROM laps
          WHERE user_id = $1 AND track = $2 AND car = $3 AND recorded_at = to_timestamp($4)";
@@ -224,6 +232,7 @@ struct EntryRow {
     s2: f64,
     s3: f64,
     recorded_at: i64,
+    profile: Option<String>,
     total: i64,
 }
 
@@ -234,7 +243,7 @@ pub async fn leaderboard(
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let offset = q.offset.unwrap_or(0).max(0);
     // Best ranked lap per driver; ties keep the earlier lap.
-    let rows: Vec<EntryRow> = sqlx::query_as(
+    let rows: Vec<EntryRow> = sqlx::query_as(&format!(
         "WITH best AS (
              SELECT DISTINCT ON (l.user_id) l.*
              FROM laps l
@@ -247,11 +256,12 @@ pub async fn leaderboard(
          )
          SELECT r.rank, r.id, CASE WHEN r.anonymous THEN NULL ELSE u.display_name END AS driver,
                 r.car, r.vehicle_name, r.veh_file, r.session_type, r.game_version, r.has_trace, r.lap_time, r.s1, r.s2, r.s3,
-                EXTRACT(EPOCH FROM r.recorded_at)::BIGINT AS recorded_at, r.total
+                {RECORDED_DAY} AS recorded_at, r.total,
+                CASE WHEN r.anonymous OR u.display_name IS NULL THEN NULL ELSE u.profile_id END AS profile
          FROM ranked r JOIN users u ON u.id = r.user_id
          ORDER BY r.rank, r.recorded_at
-         LIMIT $6 OFFSET $7",
-    )
+         LIMIT $6 OFFSET $7"
+    ))
     .bind(&q.track)
     .bind(&q.car_class)
     .bind(&q.car)
@@ -280,6 +290,7 @@ pub async fn leaderboard(
             s2: r.s2,
             s3: r.s3,
             recorded_at: r.recorded_at,
+            profile: r.profile,
         })
         .collect();
     Ok(Json(Leaderboard { entries, total }))

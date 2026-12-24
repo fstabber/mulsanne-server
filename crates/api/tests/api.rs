@@ -628,3 +628,355 @@ async fn admin_moderation(db: PgPool) {
     assert_eq!(live["history"][1]["live"], false);
     assert!(live["history"][1]["ended_at"].is_i64());
 }
+
+async fn named(app: &Router, seed: u8, name: &str) -> SigningKey {
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    send(app, signed(&key, "POST", "/v1/users", Some(json!({ "display_name": name })), now())).await;
+    key
+}
+
+async fn get(app: &Router, path: &str) -> (StatusCode, Value) {
+    send(app, Request::get(path).body(Body::empty()).unwrap()).await
+}
+
+async fn call(app: &Router, key: &SigningKey, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    send(app, signed(key, method, path, body, now())).await
+}
+
+/// Makes two drivers friends; returns the friendship id.
+async fn befriend(app: &Router, a: &SigningKey, b: &SigningKey) -> String {
+    let (status, invite) = call(app, a, "POST", "/v1/invites", None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, friend) = call(app, b, "POST", "/v1/friends", Some(json!({ "token": invite["token"] }))).await;
+    assert_eq!(status, StatusCode::OK);
+    friend["id"].as_str().unwrap().to_owned()
+}
+
+fn session_json(friends: bool, link: bool) -> Value {
+    let lap = |number: i32, time: f64| {
+        json!({ "number": number, "lap_time": time, "s1": time * 0.3, "s2": time * 0.4, "s3": time * 0.3,
+                "valid": true, "out_lap": number == 1, "in_lap": false })
+    };
+    json!({
+        "friends": friends, "link": link,
+        "session": {
+            "track": "Spa", "session_type": "Race", "car": "Ferrari 499P", "car_class": "Hypercar",
+            "veh_file": "50_26_FERR45066807", "started_at": now() - 7200, "position": 4, "class_position": 2, "cars": 22,
+        },
+        "laps": [lap(1, 150.0), lap(2, 124.5), lap(3, 123.9)],
+    })
+}
+
+fn record(track: &str, car: &str, time: f64) -> Value {
+    json!({ "track": track, "car": car, "car_class": "GT3", "lap_time": time, "s1": null, "s2": null, "s3": null,
+            "recorded_at": now() - 600 })
+}
+
+const SESSION: &str = "7b0c1a52-3a55-4c0e-9d0f-0d5d1c1b0a01";
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn invites_work_once(db: PgPool) {
+    let app = app(AppState::new(db.clone()));
+    let alice = named(&app, 50, "Alice").await;
+    let bob = named(&app, 51, "Bob").await;
+    let carol = named(&app, 52, "Carol").await;
+    let accept = |token: &Value| Some(json!({ "token": token }));
+
+    let (_, invite) = call(&app, &alice, "POST", "/v1/invites", None).await;
+    let token = &invite["token"];
+    // Only a hash is stored.
+    let stored: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT token_hash FROM friend_invites").fetch_all(&db).await.unwrap();
+    assert_ne!(stored[0], token.as_str().unwrap().as_bytes());
+
+    // Trying your own invite doesn't use it up.
+    let (status, body) = call(&app, &alice, "POST", "/v1/friends", accept(token)).await;
+    assert_eq!((status, &body["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("own_invite")));
+
+    let (status, friend) = call(&app, &bob, "POST", "/v1/friends", accept(token)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(friend["name"], "Alice");
+    let (status, _) = call(&app, &carol, "POST", "/v1/friends", accept(token)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Mutual, under the same id, and no user id anywhere.
+    let (_, list) = call(&app, &alice, "GET", "/v1/friends", None).await;
+    assert_eq!(list["friends"][0]["name"], "Bob");
+    assert_eq!(list["friends"][0]["id"], friend["id"]);
+    let users: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM users").fetch_all(&db).await.unwrap();
+    assert!(users.iter().all(|u| !list.to_string().contains(&u.to_string())));
+
+    // Another invite between friends changes nothing.
+    assert_eq!(befriend(&app, &bob, &alice).await, friend["id"].as_str().unwrap());
+
+    // Cancelled and expired invites don't work.
+    let (_, cancelled) = call(&app, &alice, "POST", "/v1/invites", None).await;
+    let (_, list) = call(&app, &alice, "GET", "/v1/friends", None).await;
+    assert_eq!(list["open_invites"], 1);
+    call(&app, &alice, "DELETE", "/v1/invites", None).await;
+    let (status, _) = call(&app, &carol, "POST", "/v1/friends", accept(&cancelled["token"])).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, expired) = call(&app, &alice, "POST", "/v1/invites", None).await;
+    sqlx::query("UPDATE friend_invites SET expires_at = now()").execute(&db).await.unwrap();
+    let (status, _) = call(&app, &carol, "POST", "/v1/friends", accept(&expired["token"])).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn shared_sessions_reach_only_their_audience(db: PgPool) {
+    let app = app(AppState::new(db.clone()));
+    let alice = named(&app, 50, "Alice").await;
+    let bob = named(&app, 51, "Bob").await;
+    let carol = named(&app, 52, "Carol").await;
+    let bob_id = befriend(&app, &alice, &bob).await;
+    let carol_id = befriend(&app, &bob, &carol).await;
+    let path = format!("/v1/sessions/{SESSION}");
+    let list = format!("/v1/friends/{bob_id}/sessions");
+    let detail = format!("{list}/{SESSION}");
+
+    let (status, shared) = call(&app, &alice, "PUT", &path, Some(session_json(true, false))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shared["link_id"], Value::Null);
+    let days = (shared["expires_at"].as_i64().unwrap() - now()) as f64 / 86_400.0;
+    assert!((89.9..90.1).contains(&days));
+
+    let (_, sessions) = call(&app, &bob, "GET", &list, None).await;
+    assert_eq!(sessions[0]["session"]["best_lap"], 123.9);
+    assert_eq!(sessions[0]["session"]["lap_count"], 3);
+    let (_, full) = call(&app, &bob, "GET", &detail, None).await;
+    assert_eq!(full["laps"].as_array().unwrap().len(), 3);
+
+    // A friend of a friend sees nothing, with either friendship's id.
+    for id in [&bob_id, &carol_id] {
+        let (_, body) = call(&app, &carol, "GET", &format!("/v1/friends/{id}/sessions"), None).await;
+        assert!(!body.to_string().contains("Spa"), "{body}");
+        let (status, _) = call(&app, &carol, "GET", &format!("/v1/friends/{id}/sessions/{SESSION}"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    // Nobody else can change it, take it over or stop it.
+    let (status, _) = call(&app, &bob, "PUT", &path, Some(session_json(false, true))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, &bob, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Adding a link gives it its own id; sharing again keeps it.
+    let (_, shared) = call(&app, &alice, "PUT", &path, Some(session_json(true, true))).await;
+    let link = shared["link_id"].as_str().unwrap().to_owned();
+    assert_ne!(link, SESSION.replace('-', ""));
+    let (_, again) = call(&app, &alice, "PUT", &path, Some(session_json(false, true))).await;
+    assert_eq!(again["link_id"], link);
+    // By link only now: friends no longer list it, and it names nobody.
+    let (_, sessions) = call(&app, &bob, "GET", &list, None).await;
+    assert_eq!(sessions, json!([]));
+    let (status, _) = call(&app, &bob, "GET", &detail, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, public) = get(&app, &format!("/v1/shared/{link}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(public["laps"].as_array().unwrap().len(), 3);
+    assert!(!public.to_string().contains("Alice"));
+    // The app's own id is no link.
+    let (status, _) = get(&app, &format!("/v1/shared/{SESSION}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Without the link the old one is dead, and a new one is different.
+    call(&app, &alice, "PUT", &path, Some(session_json(true, false))).await;
+    let (status, _) = get(&app, &format!("/v1/shared/{link}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, shared) = call(&app, &alice, "PUT", &path, Some(session_json(true, true))).await;
+    assert_ne!(shared["link_id"], link);
+
+    let (_, mine) = call(&app, &alice, "GET", "/v1/me/sessions", None).await;
+    assert_eq!((&mine[0]["id"], &mine[0]["friends"]), (&json!(SESSION), &json!(true)));
+
+    // Expired sessions are gone at once, and later deleted.
+    sqlx::query("UPDATE shared_sessions SET expires_at = now()").execute(&db).await.unwrap();
+    let (_, sessions) = call(&app, &bob, "GET", &list, None).await;
+    assert_eq!(sessions, json!([]));
+    assert_eq!(mulsanne_server::sessions::purge(&db).await.unwrap(), 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn removing_a_friend_cuts_both_off(db: PgPool) {
+    let app = app(AppState::new(db));
+    let alice = named(&app, 50, "Alice").await;
+    let bob = named(&app, 51, "Bob").await;
+    let id = befriend(&app, &alice, &bob).await;
+    call(&app, &alice, "PUT", &format!("/v1/sessions/{SESSION}"), Some(session_json(true, false))).await;
+    call(&app, &alice, "PUT", "/v1/me/records", Some(json!({ "records": [record("Spa", "Ferrari", 138.0)] }))).await;
+
+    let (status, _) = call(&app, &bob, "DELETE", &format!("/v1/friends/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for path in ["", "/sessions", "/records"].map(|p| format!("/v1/friends/{id}{p}")).iter().skip(1) {
+        let (status, _) = call(&app, &bob, "GET", path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (_, board) = call(&app, &bob, "GET", "/v1/friend-records?track=Spa&car_class=GT3", None).await;
+    assert_eq!(board, json!([]));
+    let (_, list) = call(&app, &alice, "GET", "/v1/friends", None).await;
+    assert_eq!(list["friends"], json!([]));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn friend_records_and_rankings_are_separate(db: PgPool) {
+    let app = app(AppState::new(db));
+    let alice = named(&app, 50, "Alice").await;
+    let bob = named(&app, 51, "Bob").await;
+    let id = befriend(&app, &alice, &bob).await;
+    let records = format!("/v1/friends/{id}/records");
+    let board = "/v1/friend-records?track=Spa&car_class=GT3";
+
+    // Ranked laps, named or anonymous, show up nowhere for friends.
+    let t = now() - 600;
+    call(&app, &alice, "POST", "/v1/laps", Some(lap_json(140.0, t, false))).await;
+    call(&app, &alice, "POST", "/v1/laps", Some(lap_json(139.0, t + 200, true))).await;
+    assert_eq!(call(&app, &bob, "GET", &records, None).await.1, json!([]));
+    assert_eq!(call(&app, &bob, "GET", board, None).await.1, json!([]));
+
+    // Records shared with friends show up nowhere in the rankings.
+    let sync = json!({ "records": [record("Spa", "BMW M4 GT3", 137.0), record("Spa", "Ferrari 296 GT3", 136.0),
+                                    record("Monza", "BMW M4 GT3", 106.0)] });
+    let (status, _) = call(&app, &alice, "PUT", "/v1/me/records", Some(sync)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, public) = get(&app, "/v1/leaderboards?track=Spa&car_class=GT3").await;
+    assert_eq!(public["total"], 1);
+    assert_eq!(public["entries"][0]["lap_time"], 139.0);
+    let (_, boards) = get(&app, "/v1/leaderboards/boards").await;
+    assert_eq!(boards.as_array().unwrap().len(), 1, "Monza is only for friends");
+
+    // Best car per friend on the board, everything on their page.
+    let (_, entries) = call(&app, &bob, "GET", board, None).await;
+    assert_eq!(entries.as_array().unwrap().len(), 1);
+    assert_eq!((&entries[0]["name"], &entries[0]["lap_time"]), (&json!("Alice"), &json!(136.0)));
+    assert_eq!(call(&app, &bob, "GET", &records, None).await.1.as_array().unwrap().len(), 3);
+
+    // A slower lap doesn't replace a faster one, unless that one was removed.
+    let slower = json!({ "records": [record("Spa", "Ferrari 296 GT3", 141.0)] });
+    call(&app, &alice, "PUT", "/v1/me/records", Some(slower.clone())).await;
+    assert_eq!(call(&app, &bob, "GET", board, None).await.1[0]["lap_time"], 136.0);
+    let replace = json!({ "removed": [{ "track": "Spa", "car": "Ferrari 296 GT3" }, { "track": "Spa", "car": "BMW M4 GT3" }],
+                          "records": slower["records"] });
+    call(&app, &alice, "PUT", "/v1/me/records", Some(replace)).await;
+    assert_eq!(call(&app, &bob, "GET", board, None).await.1[0]["lap_time"], 141.0);
+
+    let (status, _) =
+        call(&app, &alice, "PUT", "/v1/me/records", Some(json!({ "records": [record("Spa", "x", 1.0)] }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    call(&app, &alice, "DELETE", "/v1/me/records", None).await;
+    assert_eq!(call(&app, &bob, "GET", &records, None).await.1, json!([]));
+    assert_eq!(get(&app, "/v1/leaderboards?track=Spa&car_class=GT3").await.1["total"], 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn friends_see_a_live_share_only_when_it_is_opened_to_them(db: PgPool) {
+    let state = AppState::new(db);
+    let app = app(state.clone());
+    let alice = named(&app, 50, "Alice").await;
+    let bob = named(&app, 51, "Bob").await;
+    befriend(&app, &alice, &bob).await;
+    let live = || async { call(&app, &bob, "GET", "/v1/friends", None).await.1["friends"][0]["live"].clone() };
+
+    let (_, share) = call(&app, &alice, "POST", "/v1/live", None).await;
+    let id = share["id"].as_str().unwrap();
+    let path = format!("/v1/live/{id}");
+    assert_eq!(live().await, Value::Null);
+
+    let (status, _) = call(&app, &bob, "PATCH", &path, Some(json!({ "friends": true }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, &alice, "PATCH", &path, Some(json!({ "friends": true }))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(live().await, id);
+    call(&app, &alice, "PATCH", &path, Some(json!({ "friends": false }))).await;
+    assert_eq!(live().await, Value::Null);
+
+    // One that timed out in memory isn't live, whatever the table says.
+    call(&app, &alice, "PATCH", &path, Some(json!({ "friends": true }))).await;
+    state.live.end(id);
+    assert_eq!(live().await, Value::Null);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn public_profiles_show_what_the_rankings_show(db: PgPool) {
+    let app = app(AppState::new(db));
+    let alice = named(&app, 50, "Alice").await;
+    let bob = named(&app, 51, "Bob").await;
+    let anonymous = register(&app, 52).await;
+    let t = now() - 90_000;
+    let on = |track: &str, time: f64, at: i64, anonymous: bool| {
+        let mut lap = lap_json(time, at, anonymous);
+        lap["track"] = json!(track);
+        lap["track_length"] = json!(5000.0);
+        Some(lap)
+    };
+    call(&app, &bob, "POST", "/v1/laps", on("Test Raceway", 90.0, t, false)).await;
+    call(&app, &alice, "POST", "/v1/laps", on("Test Raceway", 91.0, t, false)).await;
+    // Her best lap here is anonymous, so the slower named one stays hidden too.
+    call(&app, &alice, "POST", "/v1/laps", on("Other Raceway", 81.0, t + 200, false)).await;
+    call(&app, &alice, "POST", "/v1/laps", on("Other Raceway", 80.0, t + 400, true)).await;
+    call(&app, &alice, "PUT", "/v1/me/records", Some(json!({ "records": [record("Secret", "x", 60.0)] }))).await;
+
+    let board = "/v1/leaderboards?track=Test%20Raceway&car_class=GT3";
+    assert!(get(&app, board).await.1["entries"][1].get("profile").is_none());
+    let (status, _) = call(&app, &anonymous, "PUT", "/v1/me/profile", None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "needs a name");
+
+    let (_, me) = call(&app, &alice, "PUT", "/v1/me/profile", None).await;
+    let id = me["profile_id"].as_str().unwrap().to_owned();
+    assert_eq!(call(&app, &alice, "PUT", "/v1/me/profile", None).await.1["profile_id"], id);
+    let path = format!("/v1/profiles/{id}");
+    let (_, profile) = get(&app, &path).await;
+    assert_eq!(profile["name"], "Alice");
+    assert_eq!(profile["laps"].as_array().unwrap().len(), 1, "{profile}");
+    assert_eq!((&profile["laps"][0]["rank"], &profile["laps"][0]["drivers"]), (&json!(2), &json!(2)));
+
+    // The rankings link to it from named laps only, and show the day, not the time.
+    let (_, entries) = get(&app, board).await;
+    assert_eq!(entries["entries"][1]["profile"], id);
+    assert_eq!(entries["entries"][1]["recorded_at"].as_i64().unwrap() % 86_400, 43_200);
+    let (_, other) = get(&app, "/v1/leaderboards?track=Other%20Raceway&car_class=GT3").await;
+    assert!(other["entries"][0].get("profile").is_none());
+
+    // Clearing the name hides it; turning it off kills the link.
+    call(&app, &alice, "PATCH", "/v1/me", Some(json!({ "display_name": null }))).await;
+    assert_eq!(get(&app, &path).await.0, StatusCode::NOT_FOUND);
+    call(&app, &alice, "PATCH", "/v1/me", Some(json!({ "display_name": "Alice" }))).await;
+    assert_eq!(get(&app, &path).await.0, StatusCode::OK);
+    call(&app, &alice, "DELETE", "/v1/me/profile", None).await;
+    assert_eq!(get(&app, &path).await.0, StatusCode::NOT_FOUND);
+    let (_, me) = call(&app, &alice, "PUT", "/v1/me/profile", None).await;
+    assert_ne!(me["profile_id"], id);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "needs DATABASE_URL"]
+async fn drivers_can_find_and_delete_everything_they_sent(db: PgPool) {
+    let app = app(AppState::new(db.clone()));
+    let alice = named(&app, 50, "Alice").await;
+    let bob = named(&app, 51, "Bob").await;
+    befriend(&app, &alice, &bob).await;
+    let t = now() - 600;
+    let (_, lap) = call(&app, &alice, "POST", "/v1/laps", Some(lap_json(140.0, t, true))).await;
+    call(&app, &bob, "POST", "/v1/laps", Some(lap_json(141.0, t, false))).await;
+
+    let (_, mine) = call(&app, &alice, "GET", "/v1/me/laps?limit=50", None).await;
+    assert_eq!(mine["total"], 1);
+    assert_eq!((&mine["laps"][0]["id"], &mine["laps"][0]["recorded_at"]), (&lap["id"], &json!(t)));
+
+    call(&app, &alice, "PUT", &format!("/v1/sessions/{SESSION}"), Some(session_json(true, true))).await;
+    call(&app, &alice, "PUT", "/v1/me/records", Some(json!({ "records": [record("Spa", "x", 138.0)] }))).await;
+    call(&app, &alice, "POST", "/v1/invites", None).await;
+    call(&app, &alice, "POST", "/v1/live", None).await;
+    call(&app, &alice, "DELETE", "/v1/me", None).await;
+    for table in ["friendships", "friend_invites", "shared_sessions", "friend_records", "live_shares"] {
+        let left: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}")).fetch_one(&db).await.unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+    let laps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM laps").fetch_one(&db).await.unwrap();
+    assert_eq!(laps, 1, "only Bob's");
+}

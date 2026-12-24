@@ -8,6 +8,9 @@
 use serde::{Deserialize, Serialize};
 
 pub mod signing;
+mod social;
+
+pub use social::*;
 
 /// The signed-in user, as returned by `/v1/users` and `/v1/me`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -17,6 +20,10 @@ pub struct Me {
     pub display_name: Option<String>,
     /// Unix seconds.
     pub created_at: i64,
+    /// Set while the driver has a public profile
+    /// (`https://mulsanne.xyz/driver#<profile_id>`).
+    #[serde(default)]
+    pub profile_id: Option<String>,
 }
 
 /// `POST /v1/users`: registers the signing key. Idempotent; registering a
@@ -132,8 +139,13 @@ pub struct LeaderboardEntry {
     pub s1: f64,
     pub s2: f64,
     pub s3: f64,
-    /// Unix seconds.
+    /// Unix seconds; noon UTC of the day it was driven. The exact time would
+    /// help match an anonymous lap with a session its driver shared.
     pub recorded_at: i64,
+    /// The driver's public profile, when they have one. Never set for
+    /// anonymous laps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
