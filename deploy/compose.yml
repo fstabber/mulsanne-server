@@ -1,0 +1,64 @@
+# Production on the VPS, in /opt/mulsanne (see "Deploy" in README.md).
+# Settings come from .env next to this file; env.example lists them.
+name: mulsanne
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mulsanne
+      POSTGRES_DB: mulsanne
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      # Text sorts by code point: boards keep the order apps have always had,
+      # and an update of the system's locales can't invalidate indexes.
+      POSTGRES_INITDB_ARGS: --locale=C.UTF-8
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: the first start runs a temporary server on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "mulsanne", "-d", "mulsanne"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # One instance only: live timing shares live in its memory.
+  api:
+    image: mulsanne-server:${MULSANNE_VERSION:?}
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Only Caddy reaches it.
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      DATABASE_URL: postgres://mulsanne:${POSTGRES_PASSWORD}@postgres:5432/mulsanne
+      MULSANNE_VERSION: ${MULSANNE_VERSION}
+      # Caddy replaces X-Forwarded-For with the client's IP. Check with GET /v1/ip.
+      TRUSTED_PROXY_HOPS: "1"
+      RUST_LOG: mulsanne_server=info,tower_http=info
+      S3_BUCKET: ${S3_BUCKET:?}
+      S3_ENDPOINT: ${S3_ENDPOINT:?}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?}
+      ADMIN_STEAM_ID: ${ADMIN_STEAM_ID:-}
+      API_PUBLIC_URL: https://api.mulsanne.xyz
+      ADMIN_WEB_URL: https://mulsanne.xyz/admin
+
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    restart: unless-stopped
+    # On the host's network, so it sees every client's real IP (rate limits use
+    # it); behind Docker's proxy, all IPv6 clients would look like one.
+    network_mode: host
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-api.mulsanne.xyz}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+
+volumes:
+  postgres:
+  caddy:

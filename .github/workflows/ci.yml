@@ -89,20 +89,25 @@ jobs:
     if: needs.release-please.outputs.release_created
     runs-on: ubuntu-latest
     concurrency: deploy-production
+    env:
+      VERSION: ${{ needs.release-please.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - run: docker build -t "mulsanne-server:$VERSION" .
 
-      # The admin's Steam account stays out of the repo; the deploy applies it.
-      # An unchanged value must not fail the deploy.
+      # The key can only run deploy/release.sh on the VPS, which loads this
+      # image, starts it and goes back to the previous one if it doesn't come up.
       - run: |
-          [ -z "$ADMIN_STEAM_ID" ] || flyctl secrets set --stage -a mulsanne-api ADMIN_STEAM_ID="$ADMIN_STEAM_ID" \
-            || echo "::warning::Could not stage ADMIN_STEAM_ID"
+          set -o pipefail
+          umask 077
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          docker save "mulsanne-server:$VERSION" | gzip | ssh -i "$RUNNER_TEMP/key" \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" -o StrictHostKeyChecking=yes \
+            deploy@api.mulsanne.xyz "$VERSION"
         env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_PRODUCTION }}
-          ADMIN_STEAM_ID: ${{ secrets.ADMIN_STEAM_ID }}
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
 
-      - run: flyctl deploy -c fly.toml --remote-only --env "MULSANNE_VERSION=${{ needs.release-please.outputs.version }}"
-        env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_PRODUCTION }}
+      - run: test "$(curl -fsS --retry 5 --retry-all-errors https://api.mulsanne.xyz/v1/version)" = "$VERSION"
